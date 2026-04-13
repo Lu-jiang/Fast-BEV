@@ -1,4 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+# =============================================================================
+# 【阅读顺序第1步】训练入口脚本
+# 整体流程：解析参数 → 加载配置 → 构建模型 → 构建数据集 → 开始训练
+# =============================================================================
 from __future__ import division
 
 import argparse
@@ -116,6 +120,7 @@ def parse_args():
 def main():
     args = parse_args()
 
+    # 【步骤1】加载 .py 格式的配置文件（模型结构、数据集路径、训练超参数全在里面）
     cfg = Config.fromfile(args.config)
     if args.cfg_options is not None:
         cfg.merge_from_dict(args.cfg_options)
@@ -211,12 +216,13 @@ def main():
     meta['seed'] = args.seed
     meta['exp_name'] = osp.basename(args.config)
 
+    # 【步骤2】根据 cfg.model 字段构建模型（对应 FastBEV 类）
+    # train_cfg/test_cfg 控制训练和测试时的 NMS、anchor 等参数
     model = build_model(
         cfg.model,
         train_cfg=cfg.get('train_cfg'),
         test_cfg=cfg.get('test_cfg'))
-    model.init_weights()
-    logger.info(f'Model:\n{model}')
+    model.init_weights()  # 加载 ImageNet 预训练权重（backbone 部分）
     
     frozen_det = cfg.get('frozen_det', False)
     if frozen_det:
@@ -228,6 +234,7 @@ def main():
             if not 'seg' in name:
                 param.requires_grad = False
 
+    # 【步骤3】构建训练数据集（CBGSDataset 包装器 + NuScenesMultiView_Map_Dataset2）
     datasets = [build_dataset(cfg.data.train)]
     if args.debug:
         dataset = datasets[0]
@@ -265,6 +272,8 @@ def main():
             if hasattr(datasets[0], 'PALETTE') else None)
     # add an attribute for visualization convenience
     model.CLASSES = datasets[0].CLASSES
+    # 【步骤4】启动训练循环（EpochBasedRunner，每个 epoch 遍历完整数据集）
+    # validate=False 时跳过验证，加快调试速度
     train_model(
         model,
         datasets,

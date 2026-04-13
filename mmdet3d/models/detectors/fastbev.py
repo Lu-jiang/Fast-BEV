@@ -1,4 +1,27 @@
 # -*- coding: utf-8 -*-
+# =============================================================================
+# 【阅读顺序第5步】FastBEV 主模型（最核心文件！）
+#
+# 整体架构（v1版本）：
+#   输入: 6相机 × 4时刻 图像 [B, 24, 3, H, W]
+#     ↓ backbone (ResNet-18)
+#   2D特征: [24, C, h, w] × 4个尺度
+#     ↓ neck (FPN)
+#   FPN特征: [24, 64, h, w] × 4个尺度
+#     ↓ neck_fuse (Conv2D): 多尺度特征融合
+#   融合特征: [24, 64, h, w]
+#     ↓ backproject_inplace: 2D→3D 视角变换（核心！）
+#   BEV体素: [B, 4*64, 200, 200, 4] （4时刻 × 64通道 × 200×200×4体素）
+#     ↓ neck_3d (M2BevNeck): 3D体素 → 2D BEV特征图
+#   BEV特征图: [B, 192, 100, 100]
+#     ↓ bbox_head (FreeAnchor3DHead): 检测头
+#   输出: 3D检测框
+#
+# 视角变换原理（backproject）：
+#   对BEV网格中每个3D点 P_lidar，通过投影矩阵 projection = K @ [R|t]
+#   计算其在每个相机图像上的2D坐标(u,v)，
+#   然后从2D特征图上采样对应特征填入3D体素
+# =============================================================================
 import math
 import os
 import torch
@@ -104,6 +127,16 @@ class FastBEV(BaseDetector):
 
     @staticmethod
     def _compute_projection(img_meta, stride, noise=0):
+        """计算从 LiDAR 坐标系到图像像素坐标的投影矩阵
+
+        projection = K × [R|t] / stride
+        其中 K 是相机内参（已除以stride缩放到特征图尺度），[R|t] 是外参
+
+        Args:
+            stride: FPN特征图相对于原图的下采样倍率（如P3=8, P4=16）
+        Returns:
+            projection: [n_cameras, 3, 4] 投影矩阵
+        """
         projection = []
         intrinsic = torch.tensor(img_meta["lidar2img"]["intrinsic"][:3, :3])
         intrinsic[:2] /= stride
@@ -116,6 +149,24 @@ class FastBEV(BaseDetector):
         return torch.stack(projection)
 
     def extract_feat(self, img, img_metas, mode):
+        """特征提取主函数 —— FastBEV的核心流程
+
+        步骤：
+        1. Backbone: 提取多尺度2D特征
+        2. FPN Neck: 统一到64通道
+        3. neck_fuse: 多尺度FPN特征融合
+        4. backproject: 【关键】2D特征反投影到3D BEV体素
+        5. neck_3d: 3D体素 → 2D BEV特征图
+
+        Args:
+            img: [B, N_cam*N_times, 3, H, W] 多视图多时刻图像
+            img_metas: 包含相机内外参的元信息列表
+            mode: 'train' or 'test'
+        Returns:
+            x: list of BEV特征图 [(B, C, H_bev, W_bev)]
+            None: 占位符
+            features_2d: FPN特征（用于辅助2D检测头，否则为None）
+        """
         batch_size = img.shape[0]
         img = img.reshape(
             [-1] + list(img.shape)[2:]
@@ -179,19 +230,21 @@ class FastBEV(BaseDetector):
                 mlvl_feats.append(mlvl_feats[0])
 
         mlvl_volumes = []
-        for lvl, mlvl_feat in enumerate(mlvl_feats):  
+        for lvl, mlvl_feat in enumerate(mlvl_feats):
+            # stride_i: 当前FPN层相对原图的下采样倍率（用于缩放内参矩阵）
             stride_i = math.ceil(img.shape[-1] / mlvl_feat.shape[-1])  # P4 880 / 32 = 27.5
             # [bs*seq*nv, c, h, w] -> [bs, seq*nv, c, h, w]
             mlvl_feat = mlvl_feat.reshape([batch_size, -1] + list(mlvl_feat.shape[1:]))
-            # [bs, seq*nv, c, h, w] -> list([bs, nv, c, h, w])
+            # [bs, seq*nv, c, h, w] -> list([bs, nv, c, h, w])，按时刻分割
             mlvl_feat_split = torch.split(mlvl_feat, 6, dim=1)
 
             volume_list = []
             for seq_id in range(len(mlvl_feat_split)):
                 volumes = []
                 for batch_id, seq_img_meta in enumerate(img_metas):
-                    feat_i = mlvl_feat_split[seq_id][batch_id]  # [nv, c, h, w]
+                    feat_i = mlvl_feat_split[seq_id][batch_id]  # [nv, c, h, w]，当前时刻6相机特征
                     img_meta = copy.deepcopy(seq_img_meta)
+                    # 只取当前时刻的外参（每时刻有6个相机外参）
                     img_meta["lidar2img"]["extrinsic"] = img_meta["lidar2img"]["extrinsic"][seq_id*6:(seq_id+1)*6]
                     if isinstance(img_meta["img_shape"], list):
                         img_meta["img_shape"] = img_meta["img_shape"][seq_id*6:(seq_id+1)*6]
@@ -199,6 +252,7 @@ class FastBEV(BaseDetector):
                     height = math.ceil(img_meta["img_shape"][0] / stride_i)
                     width = math.ceil(img_meta["img_shape"][1] / stride_i)
 
+                    # 计算投影矩阵（已缩放到特征图尺度）[6, 3, 4]
                     projection = self._compute_projection(
                         img_meta, stride_i, noise=self.extrinsic_noise).to(feat_i.device)
                     if self.style in ['v1', 'v2']:
@@ -207,6 +261,7 @@ class FastBEV(BaseDetector):
                     else:
                         # v3/v4 bev ms
                         n_voxels, voxel_size = self.n_voxels[lvl], self.voxel_size[lvl]
+                    # 生成3D BEV体素点云坐标 [3, vx, vy, vz]（LiDAR坐标系下的3D坐标）
                     points = get_points(  # [3, vx, vy, vz]
                         n_voxels=torch.tensor(n_voxels),
                         voxel_size=torch.tensor(voxel_size),
@@ -214,9 +269,11 @@ class FastBEV(BaseDetector):
                     ).to(feat_i.device)
 
                     if self.backproject == 'inplace':
+                        # inplace版本：多相机特征直接覆盖写入同一个体素（后写覆盖前写）
                         volume = backproject_inplace(
                             feat_i[:, :, :height, :width], points, projection)  # [c, vx, vy, vz]
                     else:
+                        # vanilla版本：计算每相机的有效性mask，加权平均
                         volume, valid = backproject_vanilla(
                             feat_i[:, :, :height, :width], points, projection)
                         volume = volume.sum(dim=0)
@@ -459,6 +516,18 @@ class FastBEV(BaseDetector):
 
 @torch.no_grad()
 def get_points(n_voxels, voxel_size, origin):
+    """生成 BEV 体素网格的3D坐标（LiDAR坐标系）
+
+    以 origin 为中心，生成均匀分布的3D点云网格。
+    这些点后续会被投影到各相机图像上，用于采样2D特征。
+
+    Args:
+        n_voxels: [vx, vy, vz] 体素数量，如 [200, 200, 4]
+        voxel_size: [dx, dy, dz] 每个体素尺寸（米），如 [0.5, 0.5, 1.5]
+        origin: BEV坐标系原点（即点云范围中心）
+    Returns:
+        points: [3, vx, vy, vz] 每个体素中心的3D坐标（x,y,z in LiDAR frame）
+    """
     points = torch.stack(
         torch.meshgrid(
             [

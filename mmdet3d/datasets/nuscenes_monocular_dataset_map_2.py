@@ -1,4 +1,12 @@
 # -*- coding: utf-8 -*-
+# =============================================================================
+# 【阅读顺序第4步】nuScenes 多视图数据集（含BEV地图分割GT）
+# 继承链: NuScenesMultiView_Map_Dataset2
+#          → NuScenesMultiViewDataset（nuscenes_monocular_dataset.py）
+#           → NuScenesDataset（nuscenes_dataset.py）
+#            → Custom3DDataset
+# 主要新增功能：生成 BEV 语义分割 GT（道路区域 + 车道线）
+# =============================================================================
 import numpy as np
 from mmdet.datasets import DATASETS
 from .nuscenes_monocular_dataset import NuScenesMultiViewDataset
@@ -18,28 +26,30 @@ import ipdb
 
 @DATASETS.register_module()
 class NuScenesMultiView_Map_Dataset2(NuScenesMultiViewDataset):
-    
+
     def __init__(self,
-                 with_box2d=False,
+                 with_box2d=False,  # 是否加载2D标注框（用于辅助2D检测头）
                  **kwargs):
         super().__init__(**kwargs)
 
         import os
         nusc_version = 'v1.0-trainval' if os.path.exists(os.path.join(self.data_root, 'v1.0-trainval')) else 'v1.0-mini'
         self.nusc = NuScenes(version=nusc_version, dataroot=self.data_root, verbose=True)
-        self.scene2map = get_scene2map(self.nusc)
-        self.maps = get_nusc_maps()
+        self.scene2map = get_scene2map(self.nusc)  # {场景名: 地图名} 映射
+        self.maps = get_nusc_maps()  # 预加载4个城市的 HD Map
         # box 2d
         self.with_box2d = with_box2d
 
+        # BEV网格参数（用于生成分割GT）
+        # xbound/ybound: [-50, 50, 0.5] → 200×200 网格，每格0.5m
         xbound = [-50, 50, 0.5]
         ybound = [-50, 50, 0.5]
         zbound = [-10, 10, 20.0]
         dbound = [4.0, 45.0, 1.0]
 
-        self.nx = np.array([(row[1] - row[0]) / row[2] for row in [xbound, ybound, zbound]], dtype='int64')
-        self.dx = np.array([row[2] for row in [xbound, ybound, zbound]])
-        self.bx = np.array([row[0] + row[2] / 2.0 for row in [xbound, ybound, zbound]])
+        self.nx = np.array([(row[1] - row[0]) / row[2] for row in [xbound, ybound, zbound]], dtype='int64')  # [200, 200, 1]
+        self.dx = np.array([row[2] for row in [xbound, ybound, zbound]])   # 体素尺寸 [0.5, 0.5, 20]
+        self.bx = np.array([row[0] + row[2] / 2.0 for row in [xbound, ybound, zbound]])  # 第一个体素中心坐标
 
         self.lane_thickness = 2
         for i in range(5):
@@ -63,6 +73,10 @@ class NuScenesMultiView_Map_Dataset2(NuScenesMultiViewDataset):
             return data
 
     def get_data_info(self, index):
+        """获取单个样本的完整数据信息，在父类基础上新增：
+        1. BEV语义分割GT（道路区域 + 车道线）→ ann_info['gt_bev_seg']
+        2. 每个相机的2D检测框 → ann_info['bboxes']
+        """
         data_info = super().get_data_info(index)
         sample_token = data_info['sample_idx']
 
@@ -152,6 +166,18 @@ class NuScenesMultiView_Map_Dataset2(NuScenesMultiViewDataset):
         return pts
 
     def _get_map_by_sample_token(self, sample_token):
+        """根据 sample_token 生成 BEV 语义分割 GT
+
+        流程：
+        1. 从 NuScenes API 获取自车位姿（ego_pose）
+        2. 将 HD Map 的道路多边形/车道线投影到自车BEV坐标系
+        3. 用 OpenCV 绘制填充多边形/折线到 200×200 的网格图上
+
+        Returns:
+            bev_seg_gt: np.ndarray, shape [200, 200, 2]
+                        通道0: 可行驶区域 (road)
+                        通道1: 车道分隔线 (lane divider)
+        """
         egopose = self.nusc.get(
             'ego_pose', 
             self.nusc.get(

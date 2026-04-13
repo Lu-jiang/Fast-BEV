@@ -58,6 +58,15 @@ You can refer to it to get faster speed.
 ```
     CUDA_VISIBLE_DEVICES="" python tools/train.py configs/fastbev/exp/paper/fastbev_m0_r18_s256x704_v200x200x4_c192_d2_f4.py --no-validate
 
+    Update Todos
+        Add comments to tools/train.py
+        Add comments to configs/fastbev/exp/paper/fastbev_m0_r18_s256x704_v200x200x4_c192_d2_f4.py
+        Add comments to mmdet3d/datasets/pipelines/multi_view.py
+        Add comments to mmdet3d/datasets/nuscenes_monocular_dataset_map_2.py
+        Add comments to mmdet3d/models/detectors/fastbev.py
+        Add comments to mmdet3d/models/necks/m2bev_neck.py
+        Add comments to mmdet3d/models/dense_heads/free_anchor3d_head.py
+
   .
   ├── work_dirs
     └── fastbev

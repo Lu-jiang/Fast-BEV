@@ -1,47 +1,75 @@
 # -*- coding: utf-8 -*-
+# =============================================================================
+# 【阅读顺序第2步】模型配置文件
+# 命名规则解读: fastbev_m0_r18_s256x704_v200x200x4_c192_d2_f4
+#   m0    = model variant 0 (v1 style，最简单版本，无多尺度BEV)
+#   r18   = ResNet-18 backbone
+#   s256x704 = 输入图像尺寸 (H=256, W=704)
+#   v200x200x4 = BEV体素网格尺寸 (X=200, Y=200, Z=4)
+#   c192  = BEV特征通道数 192
+#   d2    = M2BevNeck 层数 2
+#   f4    = 时序帧数 4 (当前帧+3个历史帧)
+# =============================================================================
 model = dict(
     type='FastBEV',
-    style="v1",
+    style="v1",  # v1=单尺度BEV, v2=图像多尺度, v3=BEV多尺度, v4=两者都有
+    # -------------------------------------------------------------------------
+    # Backbone: 2D图像特征提取器
+    # 输入: [N, 3, H, W]  输出: 4个尺度的特征图 [(N,64,...), (N,128,...), ...]
+    # -------------------------------------------------------------------------
     backbone=dict(
         type='ResNet',
         depth=18,
         num_stages=4,
-        out_indices=(0, 1, 2, 3),
-        frozen_stages=1,
+        out_indices=(0, 1, 2, 3),  # 输出4个stage的特征
+        frozen_stages=1,           # 冻结stage1（通常冻结低层特征减少计算量）
         norm_cfg=dict(type='BN', requires_grad=True),
         norm_eval=True,
         init_cfg=dict(type='Pretrained', checkpoint='torchvision://resnet18'),
         style='pytorch'
     ),
+    # -------------------------------------------------------------------------
+    # Neck(FPN): 特征金字塔网络，将多尺度特征统一到 64 通道
+    # 输入: [64, 128, 256, 512]  输出: 4个尺度均为 64 通道
+    # -------------------------------------------------------------------------
     neck=dict(
         type='FPN',
         norm_cfg=dict(type='BN', requires_grad=True),
         in_channels=[64, 128, 256, 512],
         out_channels=64,
         num_outs=4),
+    # neck_fuse: 将多尺度FPN输出在通道维融合 256(=64*4) -> 64
     neck_fuse=dict(in_channels=[256], out_channels=[64]),
+    # -------------------------------------------------------------------------
+    # neck_3d (M2BevNeck): 将3D体素特征压缩为2D BEV特征图
+    # 输入: [N, 64*4, 200, 200, 4] (Z维=4)  输出: [N, 192, 100, 100]
+    # -------------------------------------------------------------------------
     neck_3d=dict(
         type='M2BevNeck',
-        in_channels=64*4,
+        in_channels=64*4,   # FPN输出 64 通道 × 4个尺度 = 256
         out_channels=192,
         num_layers=2,
-        stride=2,
+        stride=2,           # 下采样2倍: 200x200 -> 100x100
         is_transpose=False,
-        fuse=dict(in_channels=64*4*4, out_channels=64*4),
+        fuse=dict(in_channels=64*4*4, out_channels=64*4),  # Z维合并前的融合
         norm_cfg=dict(type='BN', requires_grad=True)),
-    seg_head=None,
+    seg_head=None,  # 语义分割头，此处不使用
+    # -------------------------------------------------------------------------
+    # bbox_head (FreeAnchor3DHead): 3D检测头，在BEV特征图上预测3D框
+    # -------------------------------------------------------------------------
     bbox_head=dict(
         type='FreeAnchor3DHead',
         is_transpose=True,
-        num_classes=10,
+        num_classes=10,      # nuScenes 10类
         in_channels=192,
         feat_channels=192,
         num_convs=0,
-        use_direction_classifier=True,
-        pre_anchor_topk=25,
-        bbox_thr=0.5,
+        use_direction_classifier=True,  # 额外预测朝向（消除180度歧义）
+        pre_anchor_topk=25,  # FreeAnchor: 每个gt box选top-25候选anchor
+        bbox_thr=0.5,        # FreeAnchor: IoU阈值
         gamma=2.0,
         alpha=0.5,
+        # anchor_generator: 在BEV空间生成anchor（范围[-50,50]米，4种尺寸×2种朝向）
         anchor_generator=dict(
             type='AlignedAnchor3DRangeGenerator',
             ranges=[[-50, -50, -1.8, 50, 50, -1.8]],
@@ -53,13 +81,13 @@ model = dict(
                 [0.4, 0.4, 1],
             ],
             custom_values=[0, 0],
-            rotations=[0, 1.57],
+            rotations=[0, 1.57],  # 0度和90度两种朝向
             reshape_out=True),
         assigner_per_size=False,
         diff_rad_by_sin=True,
         dir_offset=0.7854,  # pi/4
         dir_limit_offset=0,
-        bbox_coder=dict(type='DeltaXYZWLHRBBoxCoder', code_size=9),
+        bbox_coder=dict(type='DeltaXYZWLHRBBoxCoder', code_size=9),  # 9DoF框编码
         loss_cls=dict(
             type='FocalLoss',
             use_sigmoid=True,
@@ -69,7 +97,13 @@ model = dict(
         loss_bbox=dict(type='SmoothL1Loss', beta=1.0 / 9.0, loss_weight=0.8),
         loss_dir=dict(
             type='CrossEntropyLoss', use_sigmoid=False, loss_weight=0.8)),
-    multi_scale_id=[0],
+    multi_scale_id=[0],      # 使用FPN第0层特征做BEV投影
+    # -------------------------------------------------------------------------
+    # BEV体素网格参数（核心参数！）
+    # n_voxels: BEV网格划分数量 [X=200, Y=200, Z=4]
+    # voxel_size: 每个体素的物理尺寸 [0.5m, 0.5m, 1.5m]
+    # 覆盖范围: X: 200*0.5=100m, Y: 100m, Z: 4*1.5=6m
+    # -------------------------------------------------------------------------
     n_voxels=[[200, 200, 4]],
     voxel_size=[[0.5, 0.5, 1.5]],
     # model training and testing settings
@@ -77,26 +111,26 @@ model = dict(
         assigner=dict(
             type='MaxIoUAssigner',
             iou_calculator=dict(type='BboxOverlapsNearest3D'),
-            pos_iou_thr=0.6,
-            neg_iou_thr=0.3,
+            pos_iou_thr=0.6,  # IoU>0.6 为正样本
+            neg_iou_thr=0.3,  # IoU<0.3 为负样本
             min_pos_iou=0.3,
             ignore_iof_thr=-1),
         allowed_border=0,
-        code_weight=[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.2, 0.2],
+        code_weight=[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.2, 0.2],  # xyz,wlh,r,vx,vy 各维度权重
         pos_weight=-1,
         debug=False),
     test_cfg=dict(
         score_thr=0.05,
         min_bbox_size=0,
-        nms_pre=1000,
-        max_num=500,
+        nms_pre=1000,    # NMS前保留top-1000
+        max_num=500,     # 最终保留top-500
         use_scale_nms=True,
         use_tta=False,
         # Normal-NMS
         nms_across_levels=False,
         use_rotate_nms=True,
         nms_thr=0.2,
-        # Scale-NMS
+        # Scale-NMS: 不同类别使用不同NMS参数
         nms_type_list=[
             'rotate', 'rotate', 'rotate', 'rotate', 'rotate', 'rotate', 'rotate', 'rotate', 'rotate', 'circle'],
         nms_thr_list=[0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.5, 0.5, 0.2],
@@ -105,7 +139,7 @@ model = dict(
     )
 )
 
-# If point cloud range is changed, the models should also change their point cloud range accordingly
+# 点云检测范围（单位：米）: X[-50,50], Y[-50,50], Z[-5,3]
 point_cloud_range = [-50, -50, -5, 50, 50, 3]
 # For nuScenes we usually do 10-class detection
 class_names = [
@@ -123,7 +157,11 @@ input_modality = dict(
     use_map=False,
     use_external=True)
 
+# 图像归一化参数（ImageNet均值和标准差）
 img_norm_cfg = dict(mean=[123.675, 116.28, 103.53], std=[58.395, 57.12, 57.375], to_rgb=True)
+# 数据增强配置
+# src_size: 原始图像分辨率(900x1600), input_size: 网络输入(256x704, ~1/3.5缩放)
+# resize/crop/rot/flip: 训练时的随机增强参数
 data_config = {
     'src_size': (900, 1600),
     'input_size': (256, 704),
@@ -146,6 +184,11 @@ data_config = {
 # file_client_args = dict(backend='disk')
 file_client_args = dict(backend='disk')
 
+# =============================================================================
+# 训练数据流水线（Pipeline）
+# 执行顺序：加载图像 → 加载标注 → 数据增强 → 格式化
+# MultiViewPipeline: 同时处理 6相机 × 4时刻 = 24张图像
+# =============================================================================
 train_pipeline = [
     dict(type='MultiViewPipeline', sequential=True, n_images=6, n_times=4, transforms=[
         dict(
@@ -201,10 +244,10 @@ test_pipeline = [
     dict(type='Collect3D', keys=['img'])]
 
 data = dict(
-    samples_per_gpu=1,
-    workers_per_gpu=1,
+    samples_per_gpu=1,   # 每GPU的batch size（CPU调试设为1）
+    workers_per_gpu=1,   # DataLoader的worker数
     train=dict(
-        type='CBGSDataset',
+        type='CBGSDataset',  # Class-Balanced Group Sampling: 对稀少类别过采样
         dataset=dict(
             type=dataset_type,
             data_root=data_root,
@@ -216,14 +259,14 @@ data = dict(
             box_type_3d='LiDAR',
             ann_file='data/nuscenes/nuscenes_infos_train_4d_interval3_max60.pkl',
             load_interval=1,
-            sequential=True,
-            n_times=4,
-            train_adj_ids=[1, 3, 5],
-            speed_mode='abs_velo',
+            sequential=True,     # 使用时序帧
+            n_times=4,           # 使用4帧（当前+3个历史）
+            train_adj_ids=[1, 3, 5],  # 历史帧间隔：±1, ±3, ±5 个sample（约0.5s, 1.5s, 2.5s）
+            speed_mode='abs_velo',    # 速度估计模式
             max_interval=10,
             min_interval=0,
             fix_direction=True,
-            prev_only=True,
+            prev_only=True,      # 训练时只用历史帧（不用未来帧）
             test_adj='prev',
             test_adj_ids=[1, 3, 5],
             test_time_id=None,
