@@ -189,6 +189,8 @@ def add_mim_extention():
 
 if __name__ == '__main__':
     add_mim_extention()
+    cpu_only = not (torch.cuda.is_available() or
+                    os.getenv('FORCE_CUDA', '0') == '1')
     setup(
         name='mmdet3d',
         version=get_version(),
@@ -221,7 +223,7 @@ if __name__ == '__main__':
             'build': parse_requirements('requirements/build.txt'),
             'optional': parse_requirements('requirements/optional.txt'),
         },
-        ext_modules=[
+        ext_modules=[] if cpu_only else [
             make_cuda_ext(
                 name='sparse_conv_ext',
                 module='mmdet3d.ops.spconv',
@@ -308,5 +310,5 @@ if __name__ == '__main__':
                 sources=['src/gather_points.cpp'],
                 sources_cuda=['src/gather_points_cuda.cu'])
         ],
-        cmdclass={'build_ext': BuildExtension},
+        cmdclass={} if cpu_only else {'build_ext': BuildExtension},
         zip_safe=False)

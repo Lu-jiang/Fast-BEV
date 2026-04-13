@@ -133,6 +133,7 @@ class FreeAnchor3DHead(Anchor3DHead):
                     min=0, max=1)
 
                 # object_cls_box_prob: P{a_{j} -> b_{i}}, shape: [i, c, j]
+                gt_labels_ = gt_labels_.reshape(-1)
                 num_obj = gt_labels_.size(0)
                 indices = torch.stack(
                     [torch.arange(num_obj).type_as(gt_labels_), gt_labels_],

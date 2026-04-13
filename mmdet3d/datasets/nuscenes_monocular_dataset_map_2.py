@@ -24,7 +24,9 @@ class NuScenesMultiView_Map_Dataset2(NuScenesMultiViewDataset):
                  **kwargs):
         super().__init__(**kwargs)
 
-        self.nusc = NuScenes(version='v1.0-trainval', dataroot=self.data_root, verbose=True)
+        import os
+        nusc_version = 'v1.0-trainval' if os.path.exists(os.path.join(self.data_root, 'v1.0-trainval')) else 'v1.0-mini'
+        self.nusc = NuScenes(version=nusc_version, dataroot=self.data_root, verbose=True)
         self.scene2map = get_scene2map(self.nusc)
         self.maps = get_nusc_maps()
         # box 2d

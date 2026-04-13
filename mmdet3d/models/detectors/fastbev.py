@@ -120,6 +120,9 @@ class FastBEV(BaseDetector):
         img = img.reshape(
             [-1] + list(img.shape)[2:]
         )  # [1, 6, 3, 928, 1600] -> [6, 3, 928, 1600]
+        if img.dim() == 5:
+            img = img.reshape([-1] + list(img.shape)[2:])
+        assert img.dim() == 4, f"img should be 4D before backbone, got shape {img.shape}"
         x = self.backbone(
             img
         )  # [6, 256, 232, 400]; [6, 512, 116, 200]; [6, 1024, 58, 100]; [6, 2048, 29, 50]
@@ -271,7 +274,7 @@ class FastBEV(BaseDetector):
 
         return x, None, features_2d
 
-    @auto_fp16(apply_to=('img', ))
+    # @auto_fp16(apply_to=('img', ))
     def forward(self, img, img_metas, return_loss=True, **kwargs):
         """Calls either :func:`forward_train` or :func:`forward_test` depending
         on whether ``return_loss`` is ``True``.

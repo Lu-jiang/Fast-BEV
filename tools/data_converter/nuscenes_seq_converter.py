@@ -11,14 +11,13 @@ def add_adj_info():
     interval = 3
     max_adj = 60
     sample_num = None
-    for set in ['test', 'val', 'train', ]:
-        if set in ['val', 'train']:
-            continue
+    for set in ['val', 'train']:
         dataset = pickle.load(open('./data/nuscenes/nuscenes_infos_%s.pkl' % set, 'rb'))
-        if set in ['train', 'val']:
+        import os
+        if os.path.exists('./data/nuscenes/v1.0-trainval'):
             nuscenes_version = 'v1.0-trainval'
         else:
-            nuscenes_version = 'v1.0-test'
+            nuscenes_version = 'v1.0-mini'
         dataroot = './data/nuscenes/'
         nuscenes = NuScenes(nuscenes_version, dataroot)
         map_token_to_id = dict()

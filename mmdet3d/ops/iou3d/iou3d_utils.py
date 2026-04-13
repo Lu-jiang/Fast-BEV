@@ -1,6 +1,9 @@
 import torch
 
-from . import iou3d_cuda
+try:
+    from . import iou3d_cuda
+except ImportError:
+    iou3d_cuda = None
 
 
 def boxes_iou_bev(boxes_a, boxes_b):
