@@ -21,10 +21,11 @@ class NuScenesMultiView_Map_Dataset2(NuScenesMultiViewDataset):
     
     def __init__(self,
                  with_box2d=False,
+                 version='v1.0-trainval',
                  **kwargs):
         super().__init__(**kwargs)
 
-        self.nusc = NuScenes(version='v1.0-trainval', dataroot=self.data_root, verbose=True)
+        self.nusc = NuScenes(version=version, dataroot=self.data_root, verbose=True)
         self.scene2map = get_scene2map(self.nusc)
         self.maps = get_nusc_maps()
         # box 2d
