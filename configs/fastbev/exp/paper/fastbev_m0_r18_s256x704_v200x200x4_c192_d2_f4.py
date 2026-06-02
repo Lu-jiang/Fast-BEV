@@ -1,4 +1,14 @@
 # -*- coding: utf-8 -*-
+# =============================================================================
+# Fast-BEV + 静态车道线 训练配置（训练流程第 3 步）
+#
+# 关键配置项：
+#   - model.static_head   静态车道四分支 Head
+#   - model.bbox_head     3D 目标检测 Head（与静态任务联合训练）
+#   - dataset_type        NuScenesMultiView_Map_Dataset2（含 map GT）
+#   - train_pipeline      数据增强 + gt_bev_seg 收集
+#   - data.train          CBGS 采样 + nuScenes 4D 时序帧
+# =============================================================================
 model = dict(
     type='FastBEV',
     style="v1",
@@ -10,7 +20,10 @@ model = dict(
         frozen_stages=1,
         norm_cfg=dict(type='BN', requires_grad=True),
         norm_eval=True,
-        init_cfg=dict(type='Pretrained', checkpoint='torchvision://resnet18'),
+        # DLC 无外网时不要使用 torchvision://resnet18，会卡在下载
+        init_cfg=dict(
+            type='Pretrained',
+            checkpoint='pretrained_models/resnet18-f37072fd.pth'),
         style='pytorch'
     ),
     neck=dict(
@@ -29,7 +42,20 @@ model = dict(
         is_transpose=False,
         fuse=dict(in_channels=64*4*4, out_channels=64*4),
         norm_cfg=dict(type='BN', requires_grad=True)),
+    # 【静态感知 Head】BEV 特征 → conf/type/offset/dir 四分支
+    static_head=dict(
+        type='StaticLaneHead',
+        in_channels=192,
+        feat_channels=128,
+        num_convs=2,
+        loss_weight_conf=1.0,
+        loss_weight_type=1.0,
+        loss_weight_offset=0.5,
+        loss_weight_dir=0.5,
+        pos_weight_conf=2.0,
+        pos_weight_type=1.0),
     seg_head=None,
+    # 【动态感知 Head】3D 目标检测（FreeAnchor）
     bbox_head=dict(
         type='FreeAnchor3DHead',
         is_transpose=True,
@@ -112,6 +138,7 @@ class_names = [
     'car', 'truck', 'trailer', 'bus', 'construction_vehicle', 'bicycle',
     'motorcycle', 'pedestrian', 'traffic_cone', 'barrier'
 ]
+# 【数据集类型】继承 NuScenesMultiViewDataset，额外在线生成 map GT（7 通道 gt_bev_seg）
 dataset_type = 'NuScenesMultiView_Map_Dataset2'
 data_root = './data/nuscenes/'
 # Input modality for nuScenes dataset, this is consistent with the submission
@@ -150,13 +177,16 @@ file_client_args = dict(backend='disk')
 #         data_root: 'public-1424:s3://openmmlab/datasets/detection3d/nuscenes/'}))
 
 train_pipeline = [
+    # 1. 加载 6 路相机 × 4 时序帧图像
     dict(type='MultiViewPipeline', sequential=True, n_images=6, n_times=4, transforms=[
         dict(
             type='LoadImageFromFile',
             file_client_args=file_client_args)]),
+    # 2. 加载 3D 检测标注 + BEV 静态 map 标注（with_bev_seg 触发 gt_bev_seg 加载）
+    # 注意：with_bbox/with_label 是 2D，需 dataset.with_box2d=True；当前仅 3D det + static
     dict(type='LoadAnnotations3D',
-         with_bbox=True,
-         with_label=True,
+         with_bbox_3d=True,
+         with_label_3d=True,
          with_bev_seg=True),
     dict(
         type='LoadPointsFromFile',
@@ -182,8 +212,8 @@ train_pipeline = [
     dict(type='KittiSetOrigin', point_cloud_range=point_cloud_range),
     dict(type='NormalizeMultiviewImage', **img_norm_cfg),
     dict(type='DefaultFormatBundle3D', class_names=class_names),
-    dict(type='Collect3D', keys=['img', 'gt_bboxes', 'gt_labels',
-                                 'gt_bboxes_3d', 'gt_labels_3d',
+    # 3. 打包 batch 字段（gt_bev_seg 会传入 FastBEV.forward_train）
+    dict(type='Collect3D', keys=['img', 'gt_bboxes_3d', 'gt_labels_3d',
                                  'gt_bev_seg'])]
 test_pipeline = [
     dict(type='MultiViewPipeline', sequential=True, n_images=6, n_times=4, transforms=[
@@ -205,7 +235,7 @@ test_pipeline = [
 
 data = dict(
     samples_per_gpu=1,
-    workers_per_gpu=1,
+    workers_per_gpu=4,
     train=dict(
         type='CBGSDataset',
         dataset=dict(
@@ -215,7 +245,9 @@ data = dict(
             classes=class_names,
             modality=input_modality,
             test_mode=False,
-            with_box2d=True,
+            with_box2d=False,
+            cache_gt_bev_seg=True,
+            gt_bev_seg_cache_max=2048,
             box_type_3d='LiDAR',
             version='v1.0-mini',
             ann_file='data/nuscenes/nuscenes_infos_train_4d_interval3_max60.pkl',
@@ -240,7 +272,9 @@ data = dict(
         classes=class_names,
         modality=input_modality,
         test_mode=True,
-        with_box2d=True,
+        with_box2d=False,
+        cache_gt_bev_seg=True,
+        gt_bev_seg_cache_max=2048,
         box_type_3d='LiDAR',
         version='v1.0-mini',
         ann_file='data/nuscenes/nuscenes_infos_val_4d_interval3_max60.pkl',
@@ -263,7 +297,9 @@ data = dict(
         classes=class_names,
         modality=input_modality,
         test_mode=True,
-        with_box2d=True,
+        with_box2d=False,
+        cache_gt_bev_seg=True,
+        gt_bev_seg_cache_max=2048,
         box_type_3d='LiDAR',
         version='v1.0-mini',
         ann_file='data/nuscenes/nuscenes_infos_val_4d_interval3_max60.pkl',
@@ -303,19 +339,28 @@ lr_config = dict(
 
 total_epochs = 20
 checkpoint_config = dict(interval=1)
+
+# TensorBoard：interval=10 从 iter 0 起记录 train/loss 与 loss_static_lane_* 四项
 log_config = dict(
     interval=10,
     hooks=[
         dict(type='TextLoggerHook'),
         dict(type='TensorboardLoggerHook'),
     ])
+
 evaluation = dict(interval=5)
 dist_params = dict(backend='nccl')
 find_unused_parameters = True  # todo: fix number of FPN outputs
 log_level = 'INFO'
 
-load_from = None  # 'pretrained_models/cascade_mask_rcnn_r18_fpn_coco-mstrain_3x_20e_nuim_bbox_mAP_0.5110_segm_mAP_0.4070.pth'
+# ── 训练输出目录（与 run_dlc.sh 默认一致；重训请换新目录名，勿复用旧 work_dir）──
+work_dir = './work_dirs/fastbev_m0_static_lane_gtaug_v1'
+
+# ── 权重加载：仅 backbone 通过 model.backbone.init_cfg 加载 ImageNet ResNet18 ──
+# 不要 resume 旧 Fast-BEV checkpoint（旧实验 GT 未与 BEV 增强同步）
+load_from = None
 resume_from = None
+
 workflow = [('train', 1)]
 
 # fp16 settings, the loss scale is specifically tuned to avoid Nan

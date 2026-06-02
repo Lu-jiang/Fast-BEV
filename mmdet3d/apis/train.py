@@ -17,6 +17,11 @@ from mmdet.core import DistEvalHook, EvalHook
 from mmdet.datasets import (build_dataloader, build_dataset,
                             replace_ImageToTensor)
 from mmdet.utils import get_root_logger
+
+import mmdet3d.core.hooks  # noqa: F401  注册 FreezeDetForStaticHook 等
+from mmdet3d.utils.mmcv_ddp_patch import patch_mmcv_ddp
+
+patch_mmcv_ddp()
 import ipdb # noqa
 
 

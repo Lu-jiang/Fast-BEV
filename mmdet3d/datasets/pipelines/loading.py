@@ -925,9 +925,40 @@ class LoadAnnotations3D(LoadAnnotations):
         return results
     
     def _load_bev_seg(self, results):
-        '''BEV segmentation
-        '''
-        results['gt_bev_seg'] = results['ann_info']['gt_bev_seg']
+        """
+        【训练流程第 5 步-A】加载 BEV 静态 map 真值到 pipeline dict。
+
+        调用链：
+          NuScenesMultiView_Map_Dataset2.get_data_info()
+            → ann_info['gt_bev_seg'] = _get_map_by_sample_token()  # numpy [200,200,7]
+          LoadAnnotations3D(with_bev_seg=True)  # 本函数
+            → results['gt_bev_seg'] = ann_info 里的 numpy
+          DefaultFormatBundle
+            → to_tensor + DataContainer
+          Collect3D(keys=[..., 'gt_bev_seg'])
+            → 送入 model.forward_train(gt_bev_seg=...)
+
+        【字段名 gt_bev_seg 的历史】
+          原名来自 Fast-BEV/M2BEV 的 BEV 语义分割（2 通道 road+lane mask）。
+          现在内容已改为 StaticLaneHead 的 7 通道监督，字段名未改以免动 pipeline。
+
+        【7 通道含义】
+          ch0=conf, ch1-2=type, ch3-4=offset, ch5-6=dir
+          详见 static_lane_head.py 模块注释。
+
+        【几何增强】
+          RandomFlip3D / GlobalRotScaleTrans 会自动同步变换 gt_bev_seg
+          （见 bev_static_map_transform.py），无需在此重复处理。
+        """
+        # copy：避免与 ann_info 共享内存，后续 flip/RST 只改 results 侧
+        results['gt_bev_seg'] = np.asarray(
+            results['ann_info']['gt_bev_seg'], dtype=np.float32).copy()
+        if 'bev_grid_bx' in results['ann_info']:
+            results['bev_grid_bx'] = np.asarray(
+                results['ann_info']['bev_grid_bx'], dtype=np.float32)
+        if 'bev_grid_dx' in results['ann_info']:
+            results['bev_grid_dx'] = np.asarray(
+                results['ann_info']['bev_grid_dx'], dtype=np.float32)
         return results
 
     def _load_masks_3d(self, results):
@@ -1010,6 +1041,9 @@ class LoadAnnotations3D(LoadAnnotations):
             results = self._load_masks_3d(results)
         if self.with_seg_3d:
             results = self._load_semantic_seg_3d(results)
+        # ── BEV 静态 map GT（with_bev_seg=True 时启用）──
+        # config: LoadAnnotations3D(with_bev_seg=True)
+        # 仅做字段拷贝：真值在 dataset.get_data_info 里已在线生成
         if self.with_bev_seg:
             results = self._load_bev_seg(results)
 

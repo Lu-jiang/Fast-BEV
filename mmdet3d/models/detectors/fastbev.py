@@ -42,8 +42,13 @@ class FastBEV(BaseDetector):
         with_cp=False,
         backproject='inplace',
         style='v4',
+        static_head=None,
+        # 二阶段 static-only 微调：True 时不计算 bbox_head.loss，避免 det 梯度干扰 BEV 特征
+        # 需与 FreezeDetForStaticHook(freeze_forever=True) 联用，见 fastbev_m0_r18_static_lane_ft.py
+        train_static_only=False,
     ):
         super().__init__(init_cfg=init_cfg)
+        self.train_static_only = bool(train_static_only)
         self.backbone = build_backbone(backbone)
         self.neck = build_neck(neck)
         self.neck_3d = build_neck(neck_3d)
@@ -77,6 +82,14 @@ class FastBEV(BaseDetector):
             self.seg_head = build_seg_head(seg_head)
         else:
             self.seg_head = None
+        
+        # ── static_head：静态车道线四分支 Head（conf/type/offset/dir）──
+        # 与 seg_head 互斥使用：当前 config seg_head=None, static_head=StaticLaneHead
+        # GT 仍走 gt_bev_seg 字段，但内容是 7 通道（见 nuscenes_monocular_dataset_map_2.py）
+        if static_head is not None:
+            self.static_head = build_head(static_head)
+        else:
+            self.static_head = None
 
         if bbox_head_2d is not None:
             bbox_head_2d.update(train_cfg=train_cfg_2d)
@@ -298,26 +311,46 @@ class FastBEV(BaseDetector):
     def forward_train(
         self, img, img_metas, gt_bboxes_3d, gt_labels_3d, gt_bev_seg=None, **kwargs
     ):
+        """训练前向（训练流程第 8 步）。
+
+        数据流：
+          img → backbone/neck → ViewTransformer(投影) → neck_3d → BEV 特征
+          BEV 特征 → bbox_head（3D 检测 loss）
+          BEV 特征 → static_head（静态车道 loss，需 gt_bev_seg）
+        """
         feature_bev, valids, features_2d = self.extract_feat(img, img_metas, "train")
         """
         feature_bev: [(1, 256, 100, 100)]
         valids: (1, 1, 200, 200, 12)
         features_2d: [[6, 64, 232, 400], [6, 64, 116, 200], [6, 64, 58, 100], [6, 64, 29, 50]]
         """
-        assert self.bbox_head is not None or self.seg_head is not None
+        assert self.bbox_head is not None or self.seg_head is not None or self.static_head is not None
 
         losses = dict()
-        if self.bbox_head is not None:
+        if self.bbox_head is not None and not self.train_static_only:
+            # 分支 1：3D 目标检测（FreeAnchor）；static-only 微调时不反传 det loss
             x = self.bbox_head(feature_bev)
             loss_det = self.bbox_head.loss(*x, gt_bboxes_3d, gt_labels_3d, img_metas)
             losses.update(loss_det)
 
+        # ── 旧版 BEV 语义分割（seg_head + mmseg FCNHead）──
+        # 需要 GT shape [B, 2, H, W]（road/lane 两通道 mask，long 类别索引）
+        # 当前 config 已设 seg_head=None，此分支不会执行
         if self.seg_head is not None:
             assert len(gt_bev_seg) == 1
             x_bev = self.seg_head(feature_bev)
             gt_bev = gt_bev_seg[0][None, ...].long()
             loss_seg = self.seg_head.losses(x_bev, gt_bev)
             losses.update(loss_seg)
+
+        # ── 新版静态车道线 Head（StaticLaneHead）──
+        # gt_bev_seg 来自 dataset 在线生成的 7 通道 numpy → pipeline → DataLoader
+        # static_head.loss 内部会把 200×200 GT 插值到 100×100 再算 loss
+        if self.static_head is not None:
+            assert gt_bev_seg is not None, 'static_head requires gt_bev_seg labels from dataset.'
+            pred_static = self.static_head(feature_bev)
+            loss_static = self.static_head.loss(pred_static, gt_bev_seg)
+            losses.update(loss_static)
 
         if self.bbox_head_2d is not None:
             gt_bboxes = kwargs["gt_bboxes"][0]
@@ -420,10 +453,19 @@ class FastBEV(BaseDetector):
         else:
             bbox_results = [dict()]
 
-        # BEV semantic seg
+        # 旧版 seg_head 推理：输出 bev_seg logits，evaluate_bev 算 road/lane IoU
         if self.seg_head is not None:
             x_bev = self.seg_head(feature_bev)
             bbox_results[0]['bev_seg'] = x_bev
+
+        # 新版 static_head 推理：输出 static_map，evaluate_static 算 conf/type/offset/dir
+        if self.static_head is not None:
+            pred_static = self.static_head(feature_bev)
+            bbox_results[0]['static_map'] = dict(
+                lane_conf=pred_static['lane_conf_logits'].sigmoid(),       # [B,1,H,W] 概率
+                lane_type=pred_static['lane_type_logits'].sigmoid(),       # [B,2,H,W]
+                lane_offset=pred_static['lane_offset'],                    # [B,2,H,W] 格内偏移
+                lane_dir=F.normalize(pred_static['lane_dir'], dim=1, eps=1e-6))  # 单位方向
 
         return bbox_results
 

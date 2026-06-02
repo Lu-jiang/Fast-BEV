@@ -52,10 +52,14 @@ class DefaultFormatBundle(object):
             else:
                 img = np.ascontiguousarray(results['img'].transpose(2, 0, 1))
                 results['img'] = DC(to_tensor(img), stack=True)
+        # ── 以下 key 统一转 Tensor 并包 DataContainer，供 DataLoader collate ──
         for key in [
                 'proposals', 'gt_bboxes', 'gt_bboxes_ignore', 'gt_labels',
                 'gt_labels_3d', 'attr_labels', 'pts_instance_mask',
-                'pts_semantic_mask', 'centers2d', 'depths', 'gt_bev_seg'
+                'pts_semantic_mask', 'centers2d', 'depths',
+                # gt_bev_seg：静态车道 7 通道 GT（numpy [H,W,7] → float Tensor）
+                # 最终进入 FastBEV.forward_train(gt_bev_seg=...)
+                'gt_bev_seg',
         ]:
             if key not in results:
                 continue

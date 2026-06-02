@@ -1,4 +1,14 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+# =============================================================================
+# Fast-BEV 训练入口（训练流程第 2 步）
+#
+# 主流程（main 函数）：
+#   1. 读取 config 文件（含 model.static_head / data.train_pipeline）
+#   2. build_model()  → FastBEV（含 StaticLaneHead + FreeAnchor3DHead）
+#   3. build_dataset() → NuScenesMultiView_Map_Dataset2（在线生成 gt_bev_seg）
+#   4. train_model()   → EpochBasedRunner，每 iter 调用 model.train_step()
+#      train_step 内部：img + gt_bev_seg → forward_train → loss 反传
+# =============================================================================
 from __future__ import division
 
 import argparse
@@ -20,6 +30,10 @@ if mmdet3d_root is not None and osp.exists(mmdet3d_root):
 
 from mmdet import __version__ as mmdet_version
 from mmdet3d import __version__ as mmdet3d_version
+from mmdet3d.utils.mmcv_ddp_patch import patch_mmcv_ddp
+
+patch_mmcv_ddp()  # PyTorch 2.x + 旧 mmcv：eval 时 MMDDP 属性兼容
+
 from mmdet3d.apis import train_model
 from mmdet3d.datasets import build_dataset
 from mmdet3d.models import build_model
@@ -38,6 +52,11 @@ def parse_args():
         '--resume-from', help='the checkpoint file to resume from')
     parser.add_argument(
         '--load-from', help='the checkpoint file to load from')
+    parser.add_argument(
+        '--fresh',
+        action='store_true',
+        help='全新训练：强制 resume_from=None、load_from=None，'
+        '仅使用 config 中 backbone init_cfg 预训练，不加载整模 checkpoint')
     parser.add_argument(
         '--no-validate',
         action='store_true',
@@ -81,7 +100,7 @@ def parse_args():
         choices=['none', 'pytorch', 'slurm', 'mpi'],
         default='none',
         help='job launcher')
-    parser.add_argument('--local_rank', type=int, default=0)
+    parser.add_argument('--local_rank', '--local-rank', type=int, default=0)
     parser.add_argument(
         '--autoscale-lr',
         action='store_true',
@@ -116,6 +135,7 @@ def parse_args():
 def main():
     args = parse_args()
 
+    # ── 步骤 A：加载配置 ──
     cfg = Config.fromfile(args.config)
     if args.cfg_options is not None:
         cfg.merge_from_dict(args.cfg_options)
@@ -140,6 +160,10 @@ def main():
         cfg.resume_from = args.resume_from
     if args.load_from is not None:
         cfg.load_from = args.load_from
+    # --fresh 放在最后，确保覆盖 config / cfg-options 里的 resume/load
+    if args.fresh:
+        cfg.resume_from = None
+        cfg.load_from = None
     if args.gpu_ids is not None:
         cfg.gpu_ids = args.gpu_ids
     else:
@@ -200,6 +224,13 @@ def main():
 
     # log some basic info
     logger.info(f'Distributed training: {distributed}')
+    logger.info(f'work_dir: {cfg.work_dir}')
+    logger.info(f'resume_from: {cfg.get("resume_from", None)}')
+    logger.info(f'load_from: {cfg.get("load_from", None)}')
+    if cfg.get('resume_from'):
+        logger.warning(
+            'resume_from is set — optimizer/iter 将接续旧 run；'
+            'GT 增强同步修复后建议 --fresh 并使用新 work_dir')
     logger.info(f'Config:\n{cfg.pretty_text}')
 
     # set random seeds
@@ -211,11 +242,12 @@ def main():
     meta['seed'] = args.seed
     meta['exp_name'] = osp.basename(args.config)
 
+    # ── 步骤 B：构建模型（FastBEV + static_head + bbox_head）──
     model = build_model(
         cfg.model,
         train_cfg=cfg.get('train_cfg'),
         test_cfg=cfg.get('test_cfg'))
-    model.init_weights()
+    model.init_weights()  # 加载 backbone 预训练（pretrained_models/resnet18-*.pth）
     logger.info(f'Model:\n{model}')
     
     frozen_det = cfg.get('frozen_det', False)
@@ -228,6 +260,7 @@ def main():
             if not 'seg' in name:
                 param.requires_grad = False
 
+    # ── 步骤 C：构建数据集（含 map GT 在线生成，首 epoch 较慢）──
     datasets = [build_dataset(cfg.data.train)]
     if args.debug:
         dataset = datasets[0]
@@ -265,6 +298,7 @@ def main():
             if hasattr(datasets[0], 'PALETTE') else None)
     # add an attribute for visualization convenience
     model.CLASSES = datasets[0].CLASSES
+    # ── 步骤 D：启动训练循环（日志中应出现 loss_static_lane_* 四项）──
     train_model(
         model,
         datasets,

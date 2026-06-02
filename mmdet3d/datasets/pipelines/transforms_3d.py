@@ -21,6 +21,10 @@ from mmdet.datasets.builder import PIPELINES
 from mmdet.datasets.pipelines import RandomFlip
 from ..builder import OBJECTSAMPLERS
 from .data_augment_utils import noise_per_object_v3_
+from .bev_static_map_transform import (
+    sync_gt_bev_seg_after_flip3d,
+    sync_gt_bev_seg_after_global_rst,
+)
 
 import ipdb
 
@@ -1470,6 +1474,7 @@ class GlobalRotScaleTrans(object):
         input_dict['transformation_3d_flow'].extend(['R', 'S', 'T'])
         if self.update_img2lidar:
             self.update_transform(input_dict)
+        sync_gt_bev_seg_after_global_rst(input_dict)
         return input_dict
 
     def __repr__(self):
@@ -1618,6 +1623,8 @@ class RandomFlip3D(RandomFlip):
 
         if self.update_img2lidar:
             self.update_transform(input_dict)
+        # gt_bev_seg 须与 BEV 翻转一致（见 bev_static_map_transform.py）
+        sync_gt_bev_seg_after_flip3d(input_dict)
         return input_dict
 
     def update_transform(self, input_dict):
